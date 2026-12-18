@@ -1,548 +1,290 @@
-"""
-app.py
-======
-Streamlit Interface for the "Leads Scraping & Cold Emailing" Agent.
+"""Streamlit workbench for the LangGraph outreach agent."""
 
-Run with:   streamlit run app.py
-
-Features:
-  - Niche + Location input form
-  - Demo Mode toggle (redirects emails to test address)
-  - Live streaming of agent log messages
-  - Results table from scraped_data.xlsx
-  - Email preview panel
-  - Weekly Automation "Start Next Week" button
-  - APScheduler-based scheduling setup info
-"""
-
-import os
-import time
-import threading
-import pandas as pd
+import os, re, json, ast
+from bs4 import BeautifulSoup
 import streamlit as st
-from datetime import datetime
-from dotenv import load_dotenv
+from graph import execute, model_name, generate, EmailDraft, WebsiteIssues, problem
+from tools import clean, domain, excel_bytes, load_from_excel, save_to_excel
 
-load_dotenv()
-
-# ---------------------------------------------------------------------------
-# Page Config (must be first Streamlit call)
-# ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="🤖 Leads Scraping & Cold Emailing Agent",
-    page_icon="📧",
+    page_title="Outreach Studio",
+    page_icon="✉",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
-
-# ---------------------------------------------------------------------------
-# Imports (after page config)
-# ---------------------------------------------------------------------------
-from graph import run_agent, compile_graph
-from tools import load_from_excel, EXCEL_PATH
-
-# ---------------------------------------------------------------------------
-# Session State Defaults
-# ---------------------------------------------------------------------------
-def _init_session():
-    defaults = {
-        "agent_running": False,
-        "run_complete": False,
-        "log_messages": [],
-        "last_niche": "",
-        "last_location": "",
-        "run_count": 0,
-        "show_next_week": False,
-        "scheduler_active": False,
-    }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
-
-_init_session()
-
-# ---------------------------------------------------------------------------
-# Sidebar
-# ---------------------------------------------------------------------------
-with st.sidebar:
-    st.image(
-        "https://raw.githubusercontent.com/langchain-ai/langgraph/main/docs/static/img/langgraph_logo.png",
-        width=180,
-    )
-    st.markdown("## 🤖 Agent Settings")
-    st.markdown("---")
-
-    # Workflow type badge
-    st.markdown(
-        """
-        <div style='background:#1a1a2e;border-left:4px solid #e94560;padding:10px;border-radius:4px'>
-        <b>Workflow Type</b><br>
-        🔀 <span style='color:#e94560'>Conditional</span> &amp;
-        🔁 <span style='color:#0f3460'>Iterative</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown("---")
-
-    st.markdown("### 🔑 API Key Status")
-    api_key = os.getenv("GROQ_API_KEY", "")
-    if api_key:
-        st.success("✅ GROQ API Key loaded")
-    else:
-        st.error("❌ GROQ_API_KEY not set in .env")
-
-    sender = os.getenv("SENDER_EMAIL", "")
-    if sender:
-        st.success(f"✅ Sender: {sender[:20]}...")
-    else:
-        st.warning("⚠️ SENDER_EMAIL not set (email sending disabled)")
-
-    st.markdown("---")
-    st.markdown("### 📖 LangGraph Features")
-    st.markdown(
-        """
-        - ✅ TypedDict State  
-        - ✅ Conditional Edges  
-        - ✅ Iterative Loops  
-        - ✅ Tool Use  
-        - ✅ MemorySaver  
-        - ✅ Pydantic Output  
-        """
-    )
-    st.markdown("---")
-    st.markdown("**University Group Project**  \n`LangGraph · Gemini API`")
-
-
-# ---------------------------------------------------------------------------
-# Main Header
-# ---------------------------------------------------------------------------
-st.title("📧 Leads Scraping & Cold Emailing Agent")
 st.markdown(
     """
-    > **Workflow:** `Conditional & Iterative`  
-    > Scrapes business leads → Analyses websites → Drafts personalized cold emails → Sends them automatically.
-    """
+<style>
+.block-container {max-width:1180px;padding:3.6rem 2rem 3rem}
+.hero{background:radial-gradient(ellipse at 96% 120%,#357c67,transparent 55%),#13342c;
+border:1px solid #336353;border-radius:20px;padding:1.65rem 2rem;margin:0 0 .45rem;color:white}
+.label{font:600 .74rem monospace;letter-spacing:.14em;color:#9de6cb}
+.hero h1{font:normal clamp(2rem,4vw,3rem) Georgia;color:#fff;padding:.5rem 0}
+.hero p{color:#c0ded5;margin:0}
+[data-testid="stMetricValue"]{font-size:1.9rem;color:#81dfbf}
+[data-testid="stMetric"]{background:#142824;padding:.8rem 1.1rem;border-radius:14px;color:#e4f8f3}
+[data-testid="stTabs"] button p{font-weight:600}
+</style>
+<div class="hero"><div class="label">HARIS ATTIQUE &nbsp; / &nbsp; NLP SEMESTER PROJECT</div>
+<h1>Outreach Studio</h1><p>Discover leads, review website content and draft personalized emails with LangGraph.</p></div>
+""",
+    unsafe_allow_html=True,
 )
-st.markdown("---")
 
-# ---------------------------------------------------------------------------
-# Tabs
-# ---------------------------------------------------------------------------
-tab_run, tab_results, tab_schedule, tab_about = st.tabs(
-    ["🚀 Run Agent", "📊 Results", "📅 Weekly Schedule", "ℹ️ About"]
-)
 
-# ===========================================================================
-# TAB 1: Run Agent
-# ===========================================================================
-with tab_run:
-    col1, col2 = st.columns([1, 1])
+def redact(value):
+    text = str(clean(value))
+    text = re.sub(r"(?i)[\w.+%-]+@[\w.-]+", "[email hidden]", text)
+    return re.sub(r"(?<!\w)\+?\d[\d ().-]{6,}\d", "[number hidden]", text)
 
-    with col1:
-        st.markdown("### 🎯 Target Configuration")
-        niche = st.text_input(
-            "Business Niche",
-            value=st.session_state.get("last_niche", ""),
-            placeholder="e.g., Restaurants, Dental Clinics, Law Firms",
-            help="The type of business you want to target.",
-        )
-        location = st.text_input(
-            "Location",
-            value=st.session_state.get("last_location", ""),
-            placeholder="e.g., Islamabad, Lahore, Karachi",
-            help="City or area to search for businesses.",
-        )
-        max_leads = st.slider(
-            "Maximum Leads to Process",
-            min_value=1, max_value=15, value=5,
-            help="Higher = longer runtime. Start with 3–5 for demos.",
-        )
 
-    with col2:
-        st.markdown("### ⚙️ Email Configuration")
-        demo_mode = st.toggle(
-            "🛡️ Demo Mode (Recommended)",
-            value=True,
-            help=(
-                "When ON: All emails are sent to your DEMO_TEST_EMAIL address only. "
-                "Safe for live demos and testing."
-            ),
-        )
-        if demo_mode:
-            demo_email = os.getenv("DEMO_TEST_EMAIL", "Not Set")
-            st.info(f"📨 Demo emails → `{demo_email}`")
-        else:
-            st.warning("⚠️ **Live Mode**: Emails will be sent to actual scraped addresses!")
-
-        st.markdown("---")
-        st.markdown("### 🔄 Workflow Preview")
-        st.markdown(
-            """
-            ```
-            START → ScrapeLeads
-                      ↓
-                 PrepareNextLead
-                      ↓
-              [Has Website?] ─────────────
-                  ↓ Yes              ↓ No
-            WebsiteAnalysis    NoWebsitePitch
-                  └──────────┬──────────┘
-                             ↓
-                        EmailDraft
-                             ↓
-                      EmailValidation
-                      ↓           ↓
-                   (loop)        END
-            ```
-            """
-        )
-
-    st.markdown("---")
-
-    # Run button
-    run_btn = st.button(
-        "🚀 Start Agent",
-        type="primary",
-        disabled=st.session_state.agent_running or not niche or not location,
-        width="stretch",
-    )
-
-    if run_btn:
-        if not os.getenv("GROQ_API_KEY"):
-            st.error("❌ Please set GROQ_API_KEY in your .env file before running.")
-        else:
-            st.session_state.agent_running = True
-            st.session_state.run_complete = False
-            st.session_state.log_messages = []
-            st.session_state.last_niche = niche
-            st.session_state.last_location = location
-            st.session_state.show_next_week = False
-            st.rerun()
-
-    # Agent execution (runs when flag is set)
-    if st.session_state.agent_running:
-        st.markdown("### 📡 Agent Activity Log")
-
-        log_container = st.empty()
-        progress_bar = st.progress(0)
-        status_text = st.empty()
-
-        all_logs = []
-        status_text.text("🔄 Agent is running...")
-
+def notes(value):
+    for parse in (json.loads, ast.literal_eval):
         try:
-            with st.spinner("Agent processing leads..."):
-                logs = run_agent(
-                    niche=st.session_state.last_niche,
-                    location=st.session_state.last_location,
-                    demo_mode=demo_mode,
-                    max_leads=max_leads,
-                    thread_id=f"session-{st.session_state.run_count}",
-                )
-
-            all_logs = logs
-            st.session_state.log_messages = logs
-            st.session_state.run_count += 1
-            st.session_state.agent_running = False
-            st.session_state.run_complete = True
-            st.session_state.show_next_week = True
-
-        except Exception as e:
-            st.session_state.agent_running = False
-            all_logs = [f"❌ Agent error: {str(e)}"]
-            st.session_state.log_messages = all_logs
-
-        # Display logs
-        log_text = "\n\n".join(all_logs)
-        log_container.markdown(
-            f"""
-            <div style='background:#0e1117;border:1px solid #333;border-radius:8px;
-                        padding:16px;height:400px;overflow-y:auto;font-family:monospace;
-                        font-size:0.85rem;color:#e0e0e0;'>
-            {log_text.replace(chr(10), '<br>')}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        progress_bar.progress(100)
-        status_text.text("✅ Agent run complete!")
-        st.rerun()
-
-    # Show logs from completed run
-    if st.session_state.run_complete and st.session_state.log_messages:
-        st.markdown("### 📡 Last Run Log")
-        log_text = "\n\n".join(st.session_state.log_messages)
-        st.markdown(
-            f"""
-            <div style='background:#0e1117;border:1px solid #28a745;border-radius:8px;
-                        padding:16px;height:350px;overflow-y:auto;font-family:monospace;
-                        font-size:0.85rem;color:#e0e0e0;'>
-            {log_text.replace(chr(10), '<br>')}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.success(f"✅ Agent completed! Processed leads for **{st.session_state.last_niche}** in **{st.session_state.last_location}**.")
+            obj = parse(str(value))
+            if isinstance(obj, dict):
+                return obj
+        except (SyntaxError, ValueError, TypeError):
+            pass
+    return {}
 
 
-# ===========================================================================
-# TAB 2: Results
-# ===========================================================================
-with tab_results:
-    st.markdown("### 📊 Scraped Leads & Email Status")
+def results(rows, key):
+    if not rows:
+        st.info("No leads in this view yet.")
+        return
 
-    if st.button("🔄 Refresh Results"):
-        st.rerun()
+    def has(r, k):
+        return bool(str(clean(r.get(k))).strip())
 
-    leads = load_from_excel()
-
-    if not leads:
-        st.info("No results yet. Run the agent first to see leads here.")
-    else:
-        df = pd.DataFrame(leads)
-
-        # Summary metrics
-        m1, m2, m3, m4 = st.columns(4)
-        with m1:
-            st.metric("Total Leads", len(df))
-        with m2:
-            has_web = df["has_website"].sum() if "has_website" in df.columns else 0
-            st.metric("Has Website", int(has_web))
-        with m3:
-            has_email = (df["IsEmail"] == "Yes").sum() if "IsEmail" in df.columns else 0
-            st.metric("Email Found", int(has_email))
-        with m4:
-            sent = df["email_sent"].sum() if "email_sent" in df.columns else 0
-            st.metric("Emails Sent", int(sent))
-
-        st.markdown("---")
-
-        # Display table
-        display_cols = [c for c in ["name", "address", "website", "phone", "email", "IsEmail", "email_sent", "has_website"] if c in df.columns]
-        st.dataframe(df[display_cols], width="stretch")
-
-        # Email preview section
-        st.markdown("---")
-        st.markdown("### 📨 Email Drafts Preview")
-
-        leads_with_drafts = [l for l in leads if l.get("email_draft")]
-        if leads_with_drafts:
-            selected_lead_name = st.selectbox(
-                "Select a lead to preview its email draft:",
-                options=[l["name"] for l in leads_with_drafts],
+    counts = [
+        len(rows),
+        sum(has(r, "email") for r in rows),
+        sum(has(r, "email_draft") for r in rows),
+        sum(str(r.get("email_sent")).lower() in ("true", "1", "yes") for r in rows),
+    ]
+    for col, title, count in zip(
+        st.columns(4), ["Leads", "Contacts found", "Drafts", "Sent incl. tests"], counts
+    ):
+        col.metric(title, count)
+    st.dataframe(
+        [
+            {
+                "Business": redact(r.get("name")),
+                "Domain": redact(domain(r.get("website"))),
+                "Contact": "Found" if has(r, "email") else "Missing",
+                "Status": r.get("status") or "Historical",
+            }
+            for r in rows
+        ],
+        hide_index=True,
+        use_container_width=True,
+        height=min(265, 38 + 36 * len(rows)),
+    )
+    i = st.selectbox(
+        "Review a lead",
+        range(len(rows)),
+        format_func=lambda i: f"{i + 1}  ·  " + redact(rows[i].get("name")),
+        key=key,
+    )
+    r = rows[i]
+    left, right = st.columns([2, 3])
+    with left, st.container(border=True):
+        st.subheader("Website review")
+        info = notes(r.get("website_issues"))
+        if not info or info.get("overall_score") == 0:
+            st.caption("No usable analysis for this record.")
+        else:
+            if info.get("overall_score"):
+                st.caption(f"Model estimate · {info['overall_score']} / 10")
+            st.text(
+                redact(info.get("top_recommendation") or info.get("website_concept"))
             )
-            selected = next((l for l in leads_with_drafts if l["name"] == selected_lead_name), None)
-            if selected:
-                st.markdown(f"**To:** `{selected.get('email', 'N/A')}`")
-                website_issues = selected.get("website_issues", "N/A")
-                if pd.isna(website_issues):
-                    website_issues = "N/A"
-                else:
-                    website_issues = str(website_issues)
-                st.markdown(f"**Website Issues Noted:** {website_issues[:200]}...")
-                st.markdown("**Email Body:**")
-                draft_html = selected.get("email_draft", "")
-                st.markdown(
-                    f"<div style='font-family:sans-serif;border:1px solid #333;padding:12px;border-radius:8px;max-height:300px;overflow:auto'>{draft_html}</div>",
-                    unsafe_allow_html=True,
+            for field in (
+                "design_issues",
+                "functional_issues",
+                "seo_issues",
+                "key_features",
+            ):
+                if info.get(field):
+                    st.caption(field.replace("_", " ").title())
+                    st.text(redact(" • ".join(map(str, info[field]))))
+    with right, st.container(border=True):
+        st.subheader("Email preview")
+        st.caption(
+            "Contact hidden for privacy" if has(r, "email") else "No contact recorded"
+        )
+        if has(r, "email_subject"):
+            st.text(redact(r["email_subject"]))
+        if has(r, "email_draft"):
+            st.text(
+                redact(
+                    BeautifulSoup(str(r["email_draft"]), "html.parser").get_text(
+                        " ", strip=True
+                    )
                 )
+            )
         else:
-            st.info("No email drafts available yet.")
-
-        # Download button
-        st.markdown("---")
-        if os.path.exists(EXCEL_PATH):
-            with open(EXCEL_PATH, "rb") as f:
-                st.download_button(
-                    label="⬇️ Download scraped_data.xlsx",
-                    data=f,
-                    file_name="scraped_data.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-
-
-# ===========================================================================
-# TAB 3: Weekly Schedule
-# ===========================================================================
-with tab_schedule:
-    st.markdown("### 📅 Weekly Automation (APScheduler)")
-    st.markdown(
-        """
-        This agent can be scheduled to run **5 days a week** automatically.
-        The scheduling logic uses `APScheduler` — see the code snippet below.
-        In this Streamlit demo, you can simulate starting a new weekly run.
-        """
+            st.caption("No draft available. Check the run log.")
+    st.download_button(
+        "Download Excel · includes contact details",
+        excel_bytes(rows),
+        file_name=key + ".xlsx",
+        key=key + "download",
     )
 
-    st.markdown("---")
 
-    # Weekly continuation prompt (shown after a successful run)
-    if st.session_state.show_next_week and st.session_state.run_count > 0:
-        st.markdown("### 🗓️ Start Next Week's Run")
-        st.info(
-            f"Last week you targeted: **{st.session_state.last_niche}** in **{st.session_state.last_location}**"
-        )
-        next_week_choice = st.radio(
-            "What would you like to do for this week's run?",
-            options=[
-                f"✅ Continue with same niche: '{st.session_state.last_niche}' in '{st.session_state.last_location}'",
-                "🆕 Enter a new niche and location",
-            ],
-        )
-
-        if "Continue with same" in next_week_choice:
-            if st.button("▶️ Start Next Week (Same Niche)", type="primary"):
-                st.session_state.run_complete = False
-                st.session_state.agent_running = True
-                st.session_state.show_next_week = False
-                st.rerun()
+run, review, schedule, about = st.tabs(["New run", "Results", "Schedule", "About"])
+with run:
+    left, right = st.columns([1.18, 1])
+    with left, st.container(border=True):
+        st.subheader("Find businesses")
+        a, b = st.columns(2)
+        niche = a.text_input("Business niche", "Dental Clinics")
+        place = b.text_input("Location", "Islamabad, Pakistan")
+        limit = st.slider("Maximum leads", 1, 20, 2)
+        options = ["Preview only", "Demo inbox"]
+        if os.getenv("ALLOW_LIVE_SEND") == "YES":
+            options.append("Live")
+        choice = st.radio("Delivery", options, horizontal=True)
+        mode = {"Preview only": "preview", "Demo inbox": "demo", "Live": "live"}[choice]
+        confirmed = True
+        if mode == "preview":
+            st.caption("Search and AI calls are active. Email sending is off.")
+        elif mode == "demo":
+            confirmed = st.checkbox("I verified my DEMO_TEST_EMAIL inbox in .env")
         else:
-            new_niche = st.text_input("New Niche", placeholder="e.g., Dental Clinics")
-            new_location = st.text_input("New Location", placeholder="e.g., Lahore")
-            if st.button("▶️ Start Next Week (New Niche)", type="primary"):
-                if new_niche and new_location:
-                    st.session_state.last_niche = new_niche
-                    st.session_state.last_location = new_location
-                    st.session_state.run_complete = False
-                    st.session_state.agent_running = True
-                    st.session_state.show_next_week = False
+            st.warning(
+                "Sends automatically to discovered contacts. Verify authorization first."
+            )
+            confirmed = st.checkbox("I authorize live email delivery for this run.")
+        valid = bool(niche.strip() and place.strip() and os.getenv("GROQ_API_KEY"))
+        if mode != "preview":
+            valid = valid and all(
+                os.getenv(k, "").strip()
+                for k in ["SENDER_EMAIL", "SENDER_APP_PASSWORD"]
+                + (["DEMO_TEST_EMAIL"] if mode == "demo" else [])
+            )
+        if not valid:
+            st.warning("Check inputs and required .env settings.")
+        start = st.button(
+            "Start agent",
+            type="primary",
+            disabled=not (valid and confirmed),
+            use_container_width=True,
+        )
+    with right, st.container(border=True):
+        st.subheader("Agent workflow")
+        st.caption(
+            "GROQ   /   "
+            + model_name()
+            + "   ·   "
+            + ("Key loaded" if os.getenv("GROQ_API_KEY") else "Key missing")
+        )
+        for title, desc in [
+            ("01   Discover", "Group search results by website domain."),
+            ("02   Analyze", "Review page content or propose a website concept."),
+            ("03   Compose", "Generate a subject and a personalized draft."),
+            ("04   Validate", "Check contact details and apply delivery settings."),
+        ]:
+            st.markdown("**" + title + "**")
+            st.caption(desc)
+        if st.button(
+            "Test Groq",
+            disabled=not os.getenv("GROQ_API_KEY"),
+            help="Two small model calls using fictional data. No search or email.",
+        ):
+            try:
+                with st.spinner("Checking structured output…"):
+                    audit = generate(
+                        WebsiteIssues,
+                        "Review this fictional page excerpt.",
+                        {
+                            "title": "Sample Studio",
+                            "text": "Open weekdays. Appointments available.",
+                        },
+                    )
+                    generate(
+                        EmailDraft,
+                        "Write a sample website improvement email for fictional Sample Studio.",
+                        audit,
+                    )
+                st.success("Groq passed · analysis and draft. No email sent.")
+            except Exception as exc:
+                st.error("Groq test failed · " + problem(exc))
+    log = st.empty()
+    if start:
+        st.session_state.pop("last", None)
+        try:
+            with st.spinner("Processing leads…"):
+                st.session_state.last = execute(
+                    niche.strip(),
+                    place.strip(),
+                    limit,
+                    mode,
+                    lambda lines: log.code("\n".join(lines[-6:]), language=None),
+                )
+        except Exception as exc:
+            st.error(
+                "Run interrupted · "
+                + type(exc).__name__
+                + " · check configuration before retrying."
+            )
+        log.empty()
+    if "last" in st.session_state:
+        last = st.session_state.last
+        if not last["saved"]:
+            st.warning(
+                "History was not saved. Close the workbook and retry without running the agent again."
+            )
+            if st.button("Retry save"):
+                try:
+                    save_to_excel(last["rows"])
+                    last["saved"] = True
                     st.rerun()
-                else:
-                    st.warning("Please enter both a niche and location.")
-
-    st.markdown("---")
-    st.markdown("### 📝 APScheduler Setup Code")
-    st.markdown(
-        "Copy this snippet to a `scheduler.py` file to run the agent automatically on weekdays:"
+                except Exception:
+                    st.error("Workbook still unavailable.")
+        if not last["rows"]:
+            st.warning("No matches. Check the connection or try another search.")
+        elif any("failed" in r["status"].lower() for r in last["rows"]):
+            st.warning("Some steps failed. Review the log before recording.")
+        else:
+            st.success("Run complete. Open Results to review the drafts.")
+        st.code("\n".join(last["logs"]), language=None)
+with review:
+    view = st.radio("Show", ["Latest run", "Saved history"], horizontal=True)
+    if view == "Latest run":
+        results(st.session_state.get("last", {}).get("rows", []), "latest")
+    else:
+        st.button("Refresh history")
+        try:
+            history = load_from_excel()
+        except Exception:
+            history = []
+            st.error(
+                "Cannot read the workbook. Check that the file is valid and unlocked."
+            )
+        results(history, "history")
+with schedule:
+    st.subheader("Weekday schedule")
+    st.write("Monday to Friday · 9:00 AM Pakistan time")
+    st.write(
+        "Use New run for a one-time search. For recurring searches, set SCHEDULED_NICHE, SCHEDULED_LOCATION and SCHEDULED_MAX_LEADS in .env."
     )
-    st.code(
-        """
-# scheduler.py — Run the agent automatically Mon–Fri at 9 AM
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
-from graph import run_agent
-import os
-
-scheduler = BlockingScheduler(timezone="Asia/Karachi")
-
-def scheduled_job():
-    niche    = os.getenv("SCHEDULED_NICHE", "Restaurants")
-    location = os.getenv("SCHEDULED_LOCATION", "Islamabad")
-    print(f"[Scheduler] Running agent for {niche} in {location}")
-    logs = run_agent(
-        niche=niche,
-        location=location,
-        demo_mode=True,
-        max_leads=5,
+    st.caption(
+        "Scheduler delivery setting · " + os.getenv("SCHEDULED_DELIVERY", "preview")
     )
-    for log in logs:
-        print(log)
-
-# Every weekday (Mon-Fri) at 09:00 AM Pakistan time
-scheduler.add_job(
-    scheduled_job,
-    trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=0),
-)
-
-if __name__ == "__main__":
-    print("Scheduler started. Ctrl+C to stop.")
-    scheduler.start()
-        """,
-        language="python",
+    st.code("python scheduler.py")
+    st.caption("Run in a separate terminal. Keep it open. Ctrl+C stops the scheduler.")
+with about:
+    st.subheader("Lead research & email drafting")
+    st.write(
+        "Two-person NLP semester project · Quaid-i-Azam University, Islamabad · June 2026"
     )
-
-    st.markdown(
-        """
-        **Set environment variables for the scheduler:**
-        ```bash
-        export SCHEDULED_NICHE="Restaurants"
-        export SCHEDULED_LOCATION="Islamabad"
-        python scheduler.py
-        ```
-        """
+    st.write(
+        "Hafiz Muhammad Haris Attique implemented and tested the software. His teammate contributed the idea, architecture and workflow design."
     )
-
-
-# ===========================================================================
-# TAB 4: About
-# ===========================================================================
-with tab_about:
-    st.markdown("## ℹ️ About This Agent")
-
-    col_a, col_b = st.columns(2)
-
-    with col_a:
-        st.markdown(
-            """
-            ### 🎯 Project Overview
-            **Title:** Leads Scraping & Cold Emailing Agent  
-            **Framework:** LangGraph + LangChain  
-            **LLM:** Google Gemini (`gemini-2.0-flash`)  
-            **UI:** Streamlit  
-
-            ### 🔀 Workflow Type
-            **Conditional & Iterative**
-
-            - **Conditional:** Each lead is routed through either  
-              `WebsiteAnalysisNode` (has website) or  
-              `NoWebsitePitchNode` (no website).
-
-            - **Iterative:** The agent loops through every scraped  
-              lead one-by-one until all are processed.
-
-            ### 🛠️ Tech Stack
-            | Tool | Purpose |
-            |------|---------|
-            | LangGraph | Agent orchestration |
-            | Gemini API | LLM calls |
-            | DuckDuckGo Search | Lead scraping |
-            | BeautifulSoup4 | Website analysis |
-            | Pandas / openpyxl | Data persistence |
-            | smtplib | Email sending |
-            | APScheduler | Weekly automation |
-            | Pydantic | Structured output |
-            """
-        )
-
-    with col_b:
-        st.markdown(
-            """
-            ### 🗺️ Agent Nodes
-            | Node | Purpose |
-            |------|---------|
-            | `ScrapeLeads` | DuckDuckGo + BeautifulSoup |
-            | `PrepareNextLead` | Loop iterator |
-            | `WebsiteAnalysis` | LLM website audit |
-            | `NoWebsitePitch` | LLM pitch generator |
-            | `EmailDraft` | LLM copywriter |
-            | `EmailValidation` | Find & send email |
-
-            ### ✅ LangGraph Features
-            - **TypedDict** — `AgentState` manages all session data
-            - **Conditional Edges** — `route_by_website`, `route_after_validation`
-            - **Loops** — Iterates over every scraped lead
-            - **Tool Use** — scrape, fetch, find_email, send_email
-            - **MemorySaver** — Persists state across graph steps
-            - **Pydantic** — `WebsiteIssues` and `EmailDraft` structured outputs
-
-            ### 📁 Repository Structure
-            ```
-            ├── app.py              # Streamlit UI
-            ├── graph.py            # LangGraph logic
-            ├── tools.py            # Scraping & email tools
-            ├── agent.ipynb         # Jupyter notebook
-            ├── requirements.txt
-            ├── .env.example
-            ├── .gitignore
-            ├── flowchart/          # Graph visualisation
-            └── slides/             # Presentation slides
-            ```
-            """
-        )
-
-    st.markdown("---")
-    st.markdown(
-        "<center><small>Built with ❤️ using LangGraph · Gemini API · Streamlit</small></center>",
-        unsafe_allow_html=True,
+    st.caption("Python  /  LangGraph  /  LangChain  /  Groq  /  Streamlit")
+    st.write(
+        "AI suggestions use page excerpts. Review each claim before use. Contact details are hidden in the interface but included in Excel exports."
     )

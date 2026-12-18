@@ -41,32 +41,34 @@ def run_weekly_job():
     niche = os.getenv("SCHEDULED_NICHE", "Restaurants")
     location = os.getenv("SCHEDULED_LOCATION", "Islamabad")
     max_leads = int(os.getenv("SCHEDULED_MAX_LEADS", "10"))
-    demo_mode = os.getenv("SCHEDULED_DEMO_MODE", "true").lower() == "true"
+    delivery = os.getenv("SCHEDULED_DELIVERY", "preview").strip().lower()
 
-    logger.info(f"{'='*60}")
-    logger.info(f"Weekly Agent Job Started — {datetime.now().strftime('%A, %d %B %Y %H:%M')}")
-    logger.info(f"Niche: {niche} | Location: {location} | Demo Mode: {demo_mode}")
-    logger.info(f"{'='*60}")
+    logger.info(f"{'=' * 60}")
+    logger.info(
+        f"Weekly Agent Job Started — {datetime.now().strftime('%A, %d %B %Y %H:%M')}"
+    )
+    logger.info(f"Niche: {niche} | Location: {location} | Delivery: {delivery}")
+    logger.info(f"{'=' * 60}")
 
     try:
         # Import here to avoid circular import issues at module load time
-        from graph import run_agent
+        from graph import execute
 
-        logs = run_agent(
+        result = execute(
             niche=niche,
             location=location,
-            demo_mode=demo_mode,
+            delivery=delivery,
             max_leads=max_leads,
             thread_id=f"scheduled-{datetime.now().strftime('%Y%m%d')}",
         )
 
         logger.info("Agent logs:")
-        for msg in logs:
+        for msg in result["logs"]:
             # Strip markdown formatting for plain log output
             clean_msg = msg.replace("**", "").replace("`", "")
             logger.info(f"  {clean_msg}")
 
-        logger.info("✅ Weekly job completed successfully.")
+        logger.info("✅ Weekly job finished. Review individual lead statuses.")
 
     except Exception as exc:
         logger.error(f"❌ Weekly job failed: {exc}", exc_info=True)

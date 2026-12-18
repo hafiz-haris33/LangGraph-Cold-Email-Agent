@@ -25,14 +25,12 @@ from typing import Optional
 import requests
 import pandas as pd
 from bs4 import BeautifulSoup
-from urllib3.exceptions import InsecureRequestWarning
-
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-
-try:
-    from ddgs import DDGS
-except ImportError:  # pragma: no cover - compatibility fallback
-    from duckduckgo_search import DDGS
+from ddgs import DDGS
+from urllib.parse import urlsplit, urljoin
+from pathlib import Path
+from filelock import FileLock
+from io import BytesIO
+import tempfile, shutil, ssl, socket, ipaddress
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -41,7 +39,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-EXCEL_PATH = "scraped_data.xlsx"
+EXCEL_PATH = str(Path(__file__).with_name("scraped_data.xlsx"))
 REQUEST_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -52,12 +50,40 @@ REQUEST_HEADERS = {
 REQUEST_TIMEOUT = 10  # seconds
 
 DIRECTORY_KEYWORDS = (
-    "best ", "top ", "reviews", "list of", "restaurants in ", "menu with prices",
-    "restaurant guru", "tripadvisor", "kfoods", "foodpanda", "opentable",
-    "marham", "lawzana", "hg.org", "directory", "guide", "listicle",
-    "jobs", "blog", "blogs", "news", "archives", "tag", "tags", "article",
-    "articles", "opens up", "cracks down", "mustakbil", "trendinginsocial",
-    "mmnews", "telecoalert", "food of pakistan", "reviews & ratings",
+    "best ",
+    "top ",
+    "reviews",
+    "list of",
+    "restaurants in ",
+    "menu with prices",
+    "restaurant guru",
+    "tripadvisor",
+    "kfoods",
+    "foodpanda",
+    "opentable",
+    "marham",
+    "lawzana",
+    "hg.org",
+    "directory",
+    "guide",
+    "listicle",
+    "jobs",
+    "blog",
+    "blogs",
+    "news",
+    "archives",
+    "tag",
+    "tags",
+    "article",
+    "articles",
+    "opens up",
+    "cracks down",
+    "mustakbil",
+    "trendinginsocial",
+    "mmnews",
+    "telecoalert",
+    "food of pakistan",
+    "reviews & ratings",
 )
 
 
@@ -93,10 +119,24 @@ def scrape_leads(niche: str, location: str, max_results: int = 10) -> list[dict]
         return leads
 
     skip_domains = [
-        "facebook.com", "instagram.com", "twitter.com", "linkedin.com",
-        "youtube.com", "google.com", "wikipedia.org", "tripadvisor.com",
-        "kfoods.com", "restaurantguru.com", "foodpanda.pk", "opentable.com",
-        "marham.pk", "lawzana.com", "hg.org", "b2c.com.pk", "humarazarya.com",
+        "facebook.com",
+        "instagram.com",
+        "twitter.com",
+        "linkedin.com",
+        "youtube.com",
+        "tiktok.com",
+        "google.com",
+        "wikipedia.org",
+        "tripadvisor.com",
+        "kfoods.com",
+        "restaurantguru.com",
+        "foodpanda.pk",
+        "opentable.com",
+        "marham.pk",
+        "lawzana.com",
+        "hg.org",
+        "b2c.com.pk",
+        "humarazarya.com",
     ]
 
     for query in _lead_search_queries(niche, location):
@@ -127,9 +167,10 @@ def scrape_leads(niche: str, location: str, max_results: int = 10) -> list[dict]
             if any(keyword in haystack.lower() for keyword in DIRECTORY_KEYWORDS):
                 continue
 
-            if href in seen_urls or title.lower() in seen_titles:
+            host = domain(href)
+            if not host or host in seen_urls or title.lower() in seen_titles:
                 continue
-            seen_urls.add(href)
+            seen_urls.add(host)
             seen_titles.add(title.lower())
 
             phone_match = re.search(r"(\+?[\d\s\-\(\)]{7,16})", body)
@@ -140,10 +181,10 @@ def scrape_leads(niche: str, location: str, max_results: int = 10) -> list[dict]
                 "address": _extract_address(body) or location,
                 "website": href,
                 "phone": phone,
-                "email": "",           # filled later
+                "email": "",  # filled later
                 "has_website": True,
                 "website_issues": "",  # filled by WebsiteAnalysisNode
-                "email_draft": "",     # filled by EmailDraftNode
+                "email_draft": "",  # filled by EmailDraftNode
                 "email_sent": False,
             }
             leads.append(lead)
@@ -198,9 +239,7 @@ def fetch_website_text(url: str) -> dict:
     }
 
     try:
-        response = requests.get(
-            url, headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, verify=False
-        )
+        response = public_page(url)
         response.raise_for_status()
         result["page_load_ok"] = True
 
@@ -228,8 +267,7 @@ def fetch_website_text(url: str) -> dict:
         # Contact form presence
         forms = soup.find_all("form")
         result["has_contact_form"] = any(
-            "contact" in str(f).lower() or "email" in str(f).lower()
-            for f in forms
+            "contact" in str(f).lower() or "email" in str(f).lower() for f in forms
         )
 
         # Social media links
@@ -243,15 +281,6 @@ def fetch_website_text(url: str) -> dict:
         viewport = soup.find("meta", attrs={"name": re.compile("viewport", re.I)})
         result["is_mobile_meta"] = viewport is not None
 
-    except requests.exceptions.SSLError:
-        # Retry without SSL verification (common on older sites)
-        try:
-            response = requests.get(
-                url, headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, verify=False
-            )
-            result["page_load_ok"] = True
-        except Exception as e:
-            result["error"] = str(e)
     except Exception as exc:
         result["error"] = str(exc)
         logger.warning(f"[fetch_website_text] Failed for {url}: {exc}")
@@ -269,29 +298,31 @@ def find_email_on_website(url: str) -> Optional[str]:
 
     Returns the first valid email found, or None.
     """
-    email_pattern = re.compile(
-        r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"
-    )
+    email_pattern = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
-    pages_to_check = [url, url.rstrip("/") + "/contact", url.rstrip("/") + "/about"]
+    pages_to_check = [url, urljoin(url, "/contact"), urljoin(url, "/about")]
 
     for page_url in pages_to_check:
         try:
-            response = requests.get(
-                page_url, headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, verify=False
-            )
+            response = public_page(page_url)
             # Search raw HTML (catches obfuscated mailto: links too)
             emails_found = email_pattern.findall(response.text)
 
             # Filter out common false positives
-            blacklist = ["@example.com", "@sentry.io", "@w3.org", "@schema.org", ".png", ".jpg"]
+            blacklist = [
+                "@example.com",
+                "@sentry.io",
+                "@w3.org",
+                "@schema.org",
+                ".png",
+                ".jpg",
+            ]
             clean_emails = [
-                e for e in emails_found
-                if not any(b in e.lower() for b in blacklist)
+                e for e in emails_found if not any(b in e.lower() for b in blacklist)
             ]
 
             if clean_emails:
-                logger.info(f"[find_email] Found: {clean_emails[0]} on {page_url}")
+                logger.info("[find_email] Contact found")
                 return clean_emails[0]
 
         except Exception:
@@ -335,7 +366,7 @@ def send_cold_email(
     """
     sender_email = os.getenv("SENDER_EMAIL", "")
     sender_password = os.getenv("SENDER_APP_PASSWORD", "")
-    demo_email = os.getenv("DEMO_TEST_EMAIL", sender_email)
+    demo_email = os.getenv("DEMO_TEST_EMAIL", "").strip()
 
     if not sender_email or not sender_password:
         return {
@@ -346,6 +377,9 @@ def send_cold_email(
 
     actual_recipient = demo_email if demo_mode else recipient_email
 
+    if not re.fullmatch(r"[^@,;\s<>]+@[^@,;\s<>]+[.][^@,;\s<>]+", actual_recipient):
+        return {"success": False, "message": "Invalid mailbox", "sent_to": ""}
+    subject = " ".join(subject.splitlines())
     msg = MIMEMultipart("alternative")
     msg["From"] = sender_email
     msg["To"] = actual_recipient
@@ -355,12 +389,14 @@ def send_cold_email(
     msg.attach(part)
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        with smtplib.SMTP_SSL(
+            "smtp.gmail.com", 465, timeout=20, context=ssl.create_default_context()
+        ) as server:
             server.login(sender_email, sender_password)
             server.sendmail(sender_email, actual_recipient, msg.as_string())
 
         mode_label = "(Demo Mode)" if demo_mode else "(Live)"
-        logger.info(f"[send_cold_email] Email sent {mode_label} → {actual_recipient}")
+        logger.info(f"[send_cold_email] Email sent {mode_label}")
         return {
             "success": True,
             "message": f"Email sent successfully {mode_label}",
@@ -381,90 +417,108 @@ def send_cold_email(
 # ---------------------------------------------------------------------------
 # 5. Excel / Data Persistence Tool
 # ---------------------------------------------------------------------------
-def save_to_excel(leads: list[dict], path: str = EXCEL_PATH) -> tuple[int, int]:
-    """
-    Append new leads to the Excel file, preserving historical data.
-    
-    Logic:
-      1. Create DataFrame from current leads
-      2. If Excel file exists, read existing data and combine with new leads
-      3. Remove duplicates based on 'website' and 'phone' columns (keep='first')
-      4. Save deduplicated data back to Excel
-    
-    Returns:
-        (new_unique_leads_count, total_leads_count)
-        - new_unique_leads_count: Number of leads added in this session that weren't duplicates
-        - total_leads_count: Total number of leads in the final file
-    """
-    # Ensure all expected columns exist in the new leads DataFrame
-    expected_columns = [
-        "name", "address", "website", "phone", "email",
-        "has_website", "website_issues", "email_draft",
-        "email_sent", "IsEmail",
-    ]
-    
-    df_new = pd.DataFrame(leads)
-    for col in expected_columns:
-        if col not in df_new.columns:
-            df_new[col] = ""
-    
-    # Check if file exists and load historical data
-    if os.path.exists(path):
-        df_existing = pd.read_excel(path)
-        
-        # Ensure existing data has all expected columns
-        for col in expected_columns:
-            if col not in df_existing.columns:
-                df_existing[col] = ""
-        
-        # Combine historical and new data
-        df_combined = pd.concat([df_existing, df_new], ignore_index=True)
-    else:
-        df_combined = df_new.copy()
-    
-    # Record the initial count before deduplication
-    initial_count = len(df_combined)
-    
-    # Remove duplicates based on 'website' and 'phone'
-    # Keep 'first' to preserve historical email statuses (IsEmail, email_sent)
-    df_deduplicated = df_combined.drop_duplicates(
-        subset=["website", "phone"],
-        keep="first"
-    )
-    
-    # Save to Excel
-    df_deduplicated.to_excel(path, index=False)
-    
-    final_count = len(df_deduplicated)
-    new_unique_count = len(df_new) - (initial_count - final_count)
-    
-    logger.info(
-        f"[save_to_excel] Added {new_unique_count} new unique leads. "
-        f"Total leads in file: {final_count} → {path}"
-    )
-    
-    return (new_unique_count, final_count)
+def clean(value):
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    if isinstance(value, str) and value.strip().lower() in {
+        "nan",
+        "none",
+        "<na>",
+        "n/a",
+        "null",
+    }:
+        return ""
+    return value
 
 
-def load_from_excel(path: str = EXCEL_PATH) -> list[dict]:
-    """Load existing leads from Excel. Returns empty list if file not found."""
-    if not os.path.exists(path):
+def domain(url):
+    try:
+        url = str(clean(url)).strip()
+        if not url:
+            return ""
+        host = urlsplit(url if "://" in url else "//" + url).hostname or ""
+        return host.lower().removeprefix("www.").rstrip(".")
+    except ValueError:
+        return ""
+
+
+def public_page(url):
+    for _ in range(5):
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username
+            or parts.port not in (None, 80, 443)
+        ):
+            raise ValueError("Invalid URL")
+        addresses = socket.getaddrinfo(parts.hostname, None)
+        if not addresses or any(
+            not ipaddress.ip_address(a[4][0]).is_global for a in addresses
+        ):
+            raise ValueError("Nonpublic address")
+        r = requests.get(
+            url, headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, allow_redirects=False
+        )
+        if not r.is_redirect:
+            r.raise_for_status()
+            return r
+        url = urljoin(url, r.headers["Location"])
+    raise ValueError("Too many redirects")
+
+
+def identity(row):
+    host = domain(row.get("website"))
+    if host:
+        return "web:" + host
+    phone = re.sub(r"\D", "", str(clean(row.get("phone"))))
+    if len(phone) >= 7:
+        return "phone:" + phone
+    return "local:" + "|".join(
+        str(clean(row.get(k))).strip().casefold() for k in ("name", "address")
+    )
+
+
+def load_from_excel(path=EXCEL_PATH):
+    if not Path(path).exists():
         return []
-    df = pd.read_excel(path)
-    return df.to_dict("records")
+    frame = pd.read_excel(path, keep_default_na=False, dtype=object, engine="openpyxl")
+    return [{k: clean(v) for k, v in row.items()} for row in frame.to_dict("records")]
 
 
-def update_lead_in_excel(
-    leads: list[dict],
-    index: int,
-    updates: dict,
-    path: str = EXCEL_PATH,
-) -> list[dict]:
-    """
-    Update a single lead at `index` with `updates` dict, then persist.
-    Returns the updated leads list.
-    """
-    if 0 <= index < len(leads):
-        leads[index].update(updates)
-        save_to_excel(leads, path)  # Returns (new_count, total_count), discarded here
-    return leads
+def excel_bytes(rows):
+    out = BytesIO()
+    frame = pd.DataFrame(rows)
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        frame.to_excel(writer, index=False, sheet_name="Leads")
+        for line in writer.sheets["Leads"]:
+            for cell in line:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    return out.getvalue()
+
+
+def save_to_excel(leads, path=EXCEL_PATH):
+    """Latest result per hostname. Count new keys independently of historical duplicates."""
+    dest = Path(path)
+    with FileLock(str(dest) + ".lock", timeout=10):
+        records = {}
+        for row in load_from_excel(dest):
+            old = records.setdefault(identity(row), {})
+            old.update({k: v for k, v in row.items() if v != "" or k not in old})
+        before = set(records)
+        for row in leads:
+            records.setdefault(identity(row), {}).update(row)
+        if not leads:
+            return 0, len(records)
+        data = excel_bytes(list(records.values()))
+        backup = dest.with_suffix(".original.xlsx")
+        if dest.exists() and not backup.exists():
+            shutil.copy2(dest, backup)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+            tmp.write(data)
+        try:
+            os.replace(tmp.name, dest)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        return len(records.keys() - before), len(records)

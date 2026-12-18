@@ -1,16 +1,16 @@
 # Core LangGraph & LangChain
-langgraph>=0.2.0
+langgraph>=1.0,<2
 langchain>=0.2.0
 langchain-core>=0.2.0
 
-langchain-groq>=0.1.0
+langchain-groq>=1.0,<2
 
 # Streamlit UI
-streamlit>=1.35.0
+streamlit>=1.50,<2
 
 # Data Management
 pandas>=2.0.0
-openpyxl>=3.1.0
+openpyxl>=3.1.5
 
 # Web Scraping & Search
 ddgs>=9.0.0
@@ -22,10 +22,12 @@ lxml>=5.2.0
 pydantic>=2.0.0
 
 # Scheduling (Weekly Automation)
-APScheduler>=3.10.0
+APScheduler>=3.10.0,<4
 
 # Environment Management
 python-dotenv>=1.0.0
 
 # Utilities
 pillow>=10.0.0
+
+filelock>=3.15
